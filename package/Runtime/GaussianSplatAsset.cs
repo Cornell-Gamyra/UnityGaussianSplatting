@@ -149,7 +149,7 @@ namespace GaussianSplatting.Runtime
             };
         }
 
-        public static (int,int) CalcTextureSize(int splatCount)
+        public static (int, int) CalcTextureSize(int splatCount)
         {
             int width = kTextureWidth;
             int height = math.max(1, (splatCount + width - 1) / width);
@@ -214,6 +214,15 @@ namespace GaussianSplatting.Runtime
         // Chunk data is optional (if data formats are fully lossless then there's no chunking)
         [SerializeField] TextAsset m_ChunkData;
 
+        // Runtime-generated splats cannot use AssetDatabase/TextAsset import.
+        // These byte arrays let a build create a GaussianSplatAsset in memory
+        // from a .spz or .ply file loaded from disk.
+        [NonSerialized] byte[] m_RuntimePosData;
+        [NonSerialized] byte[] m_RuntimeColorData;
+        [NonSerialized] byte[] m_RuntimeOtherData;
+        [NonSerialized] byte[] m_RuntimeSHData;
+        [NonSerialized] byte[] m_RuntimeChunkData;
+
         [SerializeField] CameraInfo[] m_Cameras;
 
         public VectorFormat posFormat => m_PosFormat;
@@ -226,6 +235,31 @@ namespace GaussianSplatting.Runtime
         public TextAsset otherData => m_OtherData;
         public TextAsset shData => m_SHData;
         public TextAsset chunkData => m_ChunkData;
+
+        public bool hasRuntimeData =>
+            m_RuntimePosData != null && m_RuntimePosData.Length > 0 &&
+            m_RuntimeOtherData != null && m_RuntimeOtherData.Length > 0 &&
+            m_RuntimeSHData != null && m_RuntimeSHData.Length > 0 &&
+            m_RuntimeColorData != null && m_RuntimeColorData.Length > 0;
+
+        public bool hasRuntimeChunkData =>
+            m_RuntimeChunkData != null && m_RuntimeChunkData.Length > 0;
+
+        public byte[] runtimePosData => m_RuntimePosData;
+        public byte[] runtimeColorData => m_RuntimeColorData;
+        public byte[] runtimeOtherData => m_RuntimeOtherData;
+        public byte[] runtimeSHData => m_RuntimeSHData;
+        public byte[] runtimeChunkData => m_RuntimeChunkData;
+
+        public void SetRuntimeData(byte[] dataChunk, byte[] dataPos, byte[] dataOther, byte[] dataColor, byte[] dataSh)
+        {
+            m_RuntimeChunkData = dataChunk;
+            m_RuntimePosData = dataPos;
+            m_RuntimeOtherData = dataOther;
+            m_RuntimeColorData = dataColor;
+            m_RuntimeSHData = dataSh;
+        }
+
         public CameraInfo[] cameras => m_Cameras;
 
         public struct ChunkInfo

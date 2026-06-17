@@ -17,7 +17,8 @@ namespace GaussianSplatting.Editor.Utils
     [BurstCompile]
     public static class SPZFileReader
     {
-        struct SpzHeader {
+        struct SpzHeader
+        {
             public uint magic; // 0x5053474e "NGSP"
             public uint version; // 2
             public uint numPoints;
@@ -126,12 +127,12 @@ namespace GaussianSplatting.Editor.Utils
         [BurstCompile]
         struct UnpackDataJob : IJobParallelFor
         {
-            [NativeDisableParallelForRestriction] [ReadOnly] public NativeArray<byte> packedPos;
-            [NativeDisableParallelForRestriction] [ReadOnly] public NativeArray<byte> packedScale;
-            [NativeDisableParallelForRestriction] [ReadOnly] public NativeArray<byte> packedRot;
-            [NativeDisableParallelForRestriction] [ReadOnly] public NativeArray<byte> packedAlpha;
-            [NativeDisableParallelForRestriction] [ReadOnly] public NativeArray<byte> packedCol;
-            [NativeDisableParallelForRestriction] [ReadOnly] public NativeArray<byte> packedSh;
+            [NativeDisableParallelForRestriction][ReadOnly] public NativeArray<byte> packedPos;
+            [NativeDisableParallelForRestriction][ReadOnly] public NativeArray<byte> packedScale;
+            [NativeDisableParallelForRestriction][ReadOnly] public NativeArray<byte> packedRot;
+            [NativeDisableParallelForRestriction][ReadOnly] public NativeArray<byte> packedAlpha;
+            [NativeDisableParallelForRestriction][ReadOnly] public NativeArray<byte> packedCol;
+            [NativeDisableParallelForRestriction][ReadOnly] public NativeArray<byte> packedSh;
             public float fractScale;
             public int shCoeffs;
             public NativeArray<InputSplatData> splats;
@@ -158,23 +159,32 @@ namespace GaussianSplatting.Editor.Utils
                 col = col / 255.0f - new Vector3(0.5f, 0.5f, 0.5f);
                 col /= 0.15f;
                 splat.dc0 = GaussianUtils.SH0ToColor(col);
+                // Default SH to zero (important when no SH present)
+                splat.sh1 = splat.sh2 = splat.sh3 = splat.sh4 = Vector3.zero;
+                splat.sh5 = splat.sh6 = splat.sh7 = splat.sh8 = Vector3.zero;
+                splat.sh9 = splat.shA = splat.shB = splat.shC = Vector3.zero;
+                splat.shD = splat.shE = splat.shF = Vector3.zero;
 
-                int shIdx = index * shCoeffs * 3;
-                splat.sh1 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh2 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh3 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh4 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh5 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh6 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh7 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh8 = UnpackSH(shIdx); shIdx += 3;
-                splat.sh9 = UnpackSH(shIdx); shIdx += 3;
-                splat.shA = UnpackSH(shIdx); shIdx += 3;
-                splat.shB = UnpackSH(shIdx); shIdx += 3;
-                splat.shC = UnpackSH(shIdx); shIdx += 3;
-                splat.shD = UnpackSH(shIdx); shIdx += 3;
-                splat.shE = UnpackSH(shIdx); shIdx += 3;
-                splat.shF = UnpackSH(shIdx); shIdx += 3;
+                if (shCoeffs > 0 && packedSh.IsCreated && packedSh.Length > 0)
+                {
+                    int shIdx = index * shCoeffs * 3;
+
+                    if (shCoeffs > 0) splat.sh1 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 1) splat.sh2 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 2) splat.sh3 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 3) splat.sh4 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 4) splat.sh5 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 5) splat.sh6 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 6) splat.sh7 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 7) splat.sh8 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 8) splat.sh9 = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 9) splat.shA = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 10) splat.shB = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 11) splat.shC = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 12) splat.shD = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 13) splat.shE = SafeUnpackSH(ref shIdx);
+                    if (shCoeffs > 14) splat.shF = SafeUnpackSH(ref shIdx);
+                }
 
                 splats[index] = splat;
             }
@@ -186,6 +196,21 @@ namespace GaussianSplatting.Editor.Utils
                 return fx;
             }
 
+            Vector3 SafeUnpackSH(ref int idx)
+            {
+                if (idx + 2 >= packedSh.Length)
+                    return Vector3.zero;
+
+                Vector3 sh = new Vector3(
+                    packedSh[idx],
+                    packedSh[idx + 1],
+                    packedSh[idx + 2]
+                ) - new Vector3(128.0f, 128.0f, 128.0f);
+
+                sh /= 128.0f;
+                idx += 3;
+                return sh;
+            }
             Vector3 UnpackSH(int idx)
             {
                 Vector3 sh = new Vector3(packedSh[idx], packedSh[idx + 1], packedSh[idx + 2]) - new Vector3(128.0f, 128.0f, 128.0f);
