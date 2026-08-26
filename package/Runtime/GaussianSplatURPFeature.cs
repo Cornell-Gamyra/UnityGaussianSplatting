@@ -12,11 +12,10 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace GaussianSplatting.Runtime
 {
-    // MSAA-compatible URP integration for the Sana runtime fork.
-    // The Gaussian intermediate target mirrors the camera MSAA sample count so it can
-    // share the camera depth buffer safely. The composite shader uses a per-sample
-    // MSAA pass so opaque geometry edges are preserved instead of being contaminated
-    // by a pre-resolved Gaussian image.
+    // MSAA-compatible URP integration.
+    // The Gaussian render target matches the camera MSAA sample count while splats
+    // are depth-tested, but is allowed to resolve before the final composite.
+    // This avoids the full-screen per-sample composite used by the first experiment.
     //
     // ReSharper disable once InconsistentNaming
     class GaussianSplatURPFeature : ScriptableRendererFeature
@@ -34,7 +33,6 @@ namespace GaussianSplatting.Runtime
                 internal TextureHandle SourceTexture;
                 internal TextureHandle SourceDepth;
                 internal TextureHandle GaussianSplatRT;
-                internal int MsaaSamples;
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -47,17 +45,16 @@ namespace GaussianSplatting.Runtime
                 RenderTextureDescriptor rtDesc = cameraData.cameraTargetDescriptor;
                 rtDesc.depthBufferBits = 0;
 
-                // IMPORTANT: keep the Gaussian color target sample-compatible with the
-                // camera depth target. The original renderer forced this to 1, which is
-                // incompatible with an MSAA depth attachment and causes artifacts around
-                // regular Unity geometry when camera MSAA is enabled.
-                int msaaSamples = Mathf.Max(1, cameraData.cameraTargetDescriptor.msaaSamples);
-                rtDesc.msaaSamples = msaaSamples;
+                // Match the camera depth sample count while rendering the splats.
+                // This avoids binding a single-sample color target with an MSAA depth target.
+                rtDesc.msaaSamples = Mathf.Max(1, cameraData.cameraTargetDescriptor.msaaSamples);
 
-                // Keep the multisampled surface available to the composite shader instead
-                // of allowing Unity to auto-resolve it. The MSAA composite pass reads the
-                // matching sample with SV_SampleIndex.
-                rtDesc.bindMS = msaaSamples > 1;
+                // Let Unity resolve the temporary MSAA color target for sampling.
+                // The first experimental patch used bindMS=true and a Texture2DMS/
+                // SV_SampleIndex full-screen composite, which is significantly more expensive.
+                rtDesc.bindMS = false;
+
+                // Preserve the original renderer's HDR accumulation format and appearance.
                 rtDesc.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
 
                 var textureHandle = UniversalRenderer.CreateRenderGraphTexture(
@@ -70,7 +67,6 @@ namespace GaussianSplatting.Runtime
                 passData.SourceTexture = resourceData.activeColorTexture;
                 passData.SourceDepth = resourceData.activeDepthTexture;
                 passData.GaussianSplatRT = textureHandle;
-                passData.MsaaSamples = msaaSamples;
 
                 builder.UseTexture(resourceData.activeColorTexture, AccessFlags.ReadWrite);
                 builder.UseTexture(resourceData.activeDepthTexture);
@@ -84,7 +80,6 @@ namespace GaussianSplatting.Runtime
 
                     commandBuffer.SetGlobalTexture(s_gaussianSplatRT, data.GaussianSplatRT);
 
-                    // Gaussian target and camera depth now have matching sample counts.
                     CoreUtils.SetRenderTarget(
                         commandBuffer,
                         data.GaussianSplatRT,
@@ -98,16 +93,14 @@ namespace GaussianSplatting.Runtime
 
                     commandBuffer.BeginSample(GaussianSplatRenderSystem.s_ProfCompose);
 
-                    // Pass 0 = original non-MSAA path.
-                    // Pass 1 = per-sample MSAA path. It reads the corresponding sample from
-                    // _GaussianSplatRT and blends it into the corresponding camera sample.
-                    int compositePass = data.MsaaSamples > 1 ? 1 : 0;
+                    // Composite the resolved Gaussian texture once per pixel.
+                    // Pass 0 is the original composite path.
                     Blitter.BlitCameraTexture(
                         commandBuffer,
                         data.GaussianSplatRT,
                         data.SourceTexture,
                         matComposite,
-                        compositePass);
+                        0);
 
                     commandBuffer.EndSample(GaussianSplatRenderSystem.s_ProfCompose);
                 });
@@ -139,6 +132,7 @@ namespace GaussianSplatting.Runtime
         {
             if (!m_HasCamera)
                 return;
+
             renderer.EnqueuePass(m_Pass);
         }
 
