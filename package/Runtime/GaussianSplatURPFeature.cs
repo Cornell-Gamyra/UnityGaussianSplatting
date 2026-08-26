@@ -12,10 +12,10 @@ using UnityEngine.Rendering.RenderGraphModule;
 
 namespace GaussianSplatting.Runtime
 {
-    // MSAA-compatible URP integration.
-    // The Gaussian render target matches the camera MSAA sample count while splats
-    // are depth-tested, but is allowed to resolve before the final composite.
-    // This avoids the full-screen per-sample composite used by the first experiment.
+    // URP integration that keeps the Gaussian accumulation target single-sampled,
+    // while the camera itself can remain MSAA. A resolved/copied camera depth texture
+    // is requested from URP so the single-sample Gaussian color target can depth-test
+    // against a sample-compatible depth surface.
     //
     // ReSharper disable once InconsistentNaming
     class GaussianSplatURPFeature : ScriptableRendererFeature
@@ -31,7 +31,7 @@ namespace GaussianSplatting.Runtime
             {
                 internal UniversalCameraData CameraData;
                 internal TextureHandle SourceTexture;
-                internal TextureHandle SourceDepth;
+                internal TextureHandle ResolvedDepth;
                 internal TextureHandle GaussianSplatRT;
             }
 
@@ -42,19 +42,12 @@ namespace GaussianSplatting.Runtime
                 var cameraData = frameData.Get<UniversalCameraData>();
                 var resourceData = frameData.Get<UniversalResourceData>();
 
+                // Keep Gaussian accumulation single-sampled. The main camera/XR target
+                // still uses the MSAA level selected in URP (for example 4x).
                 RenderTextureDescriptor rtDesc = cameraData.cameraTargetDescriptor;
                 rtDesc.depthBufferBits = 0;
-
-                // Match the camera depth sample count while rendering the splats.
-                // This avoids binding a single-sample color target with an MSAA depth target.
-                rtDesc.msaaSamples = Mathf.Max(1, cameraData.cameraTargetDescriptor.msaaSamples);
-
-                // Let Unity resolve the temporary MSAA color target for sampling.
-                // The first experimental patch used bindMS=true and a Texture2DMS/
-                // SV_SampleIndex full-screen composite, which is significantly more expensive.
+                rtDesc.msaaSamples = 1;
                 rtDesc.bindMS = false;
-
-                // Preserve the original renderer's HDR accumulation format and appearance.
                 rtDesc.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
 
                 var textureHandle = UniversalRenderer.CreateRenderGraphTexture(
@@ -65,11 +58,11 @@ namespace GaussianSplatting.Runtime
 
                 passData.CameraData = cameraData;
                 passData.SourceTexture = resourceData.activeColorTexture;
-                passData.SourceDepth = resourceData.activeDepthTexture;
+                passData.ResolvedDepth = resourceData.cameraDepthTexture;
                 passData.GaussianSplatRT = textureHandle;
 
                 builder.UseTexture(resourceData.activeColorTexture, AccessFlags.ReadWrite);
-                builder.UseTexture(resourceData.activeDepthTexture);
+                builder.UseTexture(resourceData.cameraDepthTexture, AccessFlags.Read);
                 builder.UseTexture(textureHandle, AccessFlags.Write);
                 builder.AllowPassCulling(false);
 
@@ -80,10 +73,12 @@ namespace GaussianSplatting.Runtime
 
                     commandBuffer.SetGlobalTexture(s_gaussianSplatRT, data.GaussianSplatRT);
 
+                    // Both attachments are single-sample here. The depth texture is the
+                    // URP-provided resolved/copied depth requested by ConfigureInput(Depth).
                     CoreUtils.SetRenderTarget(
                         commandBuffer,
                         data.GaussianSplatRT,
-                        data.SourceDepth,
+                        data.ResolvedDepth,
                         ClearFlag.Color,
                         Color.clear);
 
@@ -93,8 +88,6 @@ namespace GaussianSplatting.Runtime
 
                     commandBuffer.BeginSample(GaussianSplatRenderSystem.s_ProfCompose);
 
-                    // Composite the resolved Gaussian texture once per pixel.
-                    // Pass 0 is the original composite path.
                     Blitter.BlitCameraTexture(
                         commandBuffer,
                         data.GaussianSplatRT,
@@ -133,6 +126,10 @@ namespace GaussianSplatting.Runtime
             if (!m_HasCamera)
                 return;
 
+            // Ask URP to make a camera depth texture available before this pass.
+            // This is intentionally done here; Unity's URP API documents ConfigureInput
+            // as an AddRenderPasses-time requirement.
+            m_Pass.ConfigureInput(ScriptableRenderPassInput.Depth);
             renderer.EnqueuePass(m_Pass);
         }
 
