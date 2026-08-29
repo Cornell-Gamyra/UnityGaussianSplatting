@@ -9,13 +9,22 @@ using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.XR;
 
 namespace GaussianSplatting.Runtime
 {
-    // URP integration that keeps the Gaussian accumulation target single-sampled,
-    // while the camera itself can remain MSAA. A resolved/copied camera depth texture
-    // is requested from URP so the single-sample Gaussian color target can depth-test
-    // against a sample-compatible depth surface.
+    // Hybrid URP integration:
+    //
+    // Multi Pass / mono:
+    //   Preserves the known-good v3 resolved-depth path.
+    //
+    // Single Pass Instanced / Multiview player builds:
+    //   Uses a 2-slice, single-sample Gaussian accumulation target.
+    //   Splat preparation/sorting is shared, while left/right eye data is
+    //   projected separately and drawn into the corresponding array slice.
+    //
+    // The main XR camera target keeps the MSAA level configured in URP
+    // (for example 4x). The Gaussian accumulation target stays 1x.
     //
     // ReSharper disable once InconsistentNaming
     class GaussianSplatURPFeature : ScriptableRendererFeature
@@ -24,8 +33,10 @@ namespace GaussianSplatting.Runtime
         {
             const string GaussianSplatRTName = "_GaussianSplatRT";
             const string ProfilerTag = "GaussianSplatRenderGraph";
-            static readonly ProfilingSampler s_profilingSampler = new(ProfilerTag);
-            static readonly int s_gaussianSplatRT = Shader.PropertyToID(GaussianSplatRTName);
+
+            static readonly ProfilingSampler s_ProfilingSampler = new(ProfilerTag);
+            static readonly int s_GaussianSplatRT = Shader.PropertyToID(GaussianSplatRTName);
+            static readonly int s_CustomStereoEyeIndex = Shader.PropertyToID("_CustomStereoEyeIndex");
 
             class PassData
             {
@@ -33,6 +44,8 @@ namespace GaussianSplatting.Runtime
                 internal TextureHandle SourceTexture;
                 internal TextureHandle ResolvedDepth;
                 internal TextureHandle GaussianSplatRT;
+                internal bool IsStereo;
+                internal bool SkipStereoInEditor;
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -41,16 +54,28 @@ namespace GaussianSplatting.Runtime
 
                 var cameraData = frameData.Get<UniversalCameraData>();
                 var resourceData = frameData.Get<UniversalResourceData>();
+                RenderTextureDescriptor cameraDescriptor = cameraData.cameraTargetDescriptor;
 
-                // Keep Gaussian accumulation single-sampled. The main camera/XR target
-                // still uses the MSAA level selected in URP (for example 4x).
-                RenderTextureDescriptor rtDesc = cameraData.cameraTargetDescriptor;
+                bool singlePassRequested =
+                    XRSettings.enabled &&
+                    cameraData.camera.stereoEnabled &&
+                    (XRSettings.stereoRenderingMode == XRSettings.StereoRenderingMode.SinglePassInstanced ||
+                     XRSettings.stereoRenderingMode == XRSettings.StereoRenderingMode.SinglePassMultiview) &&
+                    cameraDescriptor.dimension == TextureDimension.Tex2DArray &&
+                    cameraDescriptor.volumeDepth >= 2;
+
+                // The upstream Quest stereo work found Editor XR stereo detection
+                // unreliable for this manual procedural path. Single Pass should be
+                // evaluated in a Windows player build, not the Editor Game view.
+                bool isStereo = singlePassRequested && !Application.isEditor;
+
+                RenderTextureDescriptor rtDesc = cameraDescriptor;
                 rtDesc.depthBufferBits = 0;
                 rtDesc.msaaSamples = 1;
                 rtDesc.bindMS = false;
                 rtDesc.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
 
-                var textureHandle = UniversalRenderer.CreateRenderGraphTexture(
+                var gaussianSplatRT = UniversalRenderer.CreateRenderGraphTexture(
                     renderGraph,
                     rtDesc,
                     GaussianSplatRTName,
@@ -59,43 +84,117 @@ namespace GaussianSplatting.Runtime
                 passData.CameraData = cameraData;
                 passData.SourceTexture = resourceData.activeColorTexture;
                 passData.ResolvedDepth = resourceData.cameraDepthTexture;
-                passData.GaussianSplatRT = textureHandle;
+                passData.GaussianSplatRT = gaussianSplatRT;
+                passData.IsStereo = isStereo;
+                passData.SkipStereoInEditor = singlePassRequested && Application.isEditor;
 
                 builder.UseTexture(resourceData.activeColorTexture, AccessFlags.ReadWrite);
                 builder.UseTexture(resourceData.cameraDepthTexture, AccessFlags.Read);
-                builder.UseTexture(textureHandle, AccessFlags.Write);
+                builder.UseTexture(gaussianSplatRT, AccessFlags.ReadWrite);
                 builder.AllowPassCulling(false);
 
                 builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
                 {
+                    // Avoid the known Editor-only stereo-array problem. Keep Multi Pass
+                    // for normal Editor regression testing; use a Windows build for SPI.
+                    if (data.SkipStereoInEditor)
+                        return;
+
                     var commandBuffer = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
-                    using var _ = new ProfilingScope(commandBuffer, s_profilingSampler);
+                    using var _ = new ProfilingScope(commandBuffer, s_ProfilingSampler);
 
-                    commandBuffer.SetGlobalTexture(s_gaussianSplatRT, data.GaussianSplatRT);
+                    commandBuffer.SetGlobalTexture(s_GaussianSplatRT, data.GaussianSplatRT);
 
-                    // Both attachments are single-sample here. The depth texture is the
-                    // URP-provided resolved/copied depth requested by ConfigureInput(Depth).
-                    CoreUtils.SetRenderTarget(
-                        commandBuffer,
-                        data.GaussianSplatRT,
-                        data.ResolvedDepth,
-                        ClearFlag.Color,
-                        Color.clear);
+                    if (data.IsStereo)
+                    {
+                        GaussianSplatRenderSystem.PreparedRenderData prepared =
+                            GaussianSplatRenderSystem.instance.PrepareSplats(
+                                data.CameraData.camera,
+                                commandBuffer);
 
-                    Material matComposite = GaussianSplatRenderSystem.instance.SortAndRenderSplats(
-                        data.CameraData.camera,
-                        commandBuffer);
+                        if (prepared == null || prepared.matComposite == null)
+                            return;
 
-                    commandBuffer.BeginSample(GaussianSplatRenderSystem.s_ProfCompose);
+                        // Render each eye into the matching slice of the 1x Gaussian
+                        // color array while depth-testing against the matching slice of
+                        // URP's resolved/copied camera depth texture.
+                        for (int eye = 0; eye < 2; eye++)
+                        {
+                            CoreUtils.SetRenderTarget(
+                                commandBuffer,
+                                data.GaussianSplatRT,
+                                data.ResolvedDepth,
+                                ClearFlag.Color,
+                                Color.clear,
+                                0,
+                                CubemapFace.Unknown,
+                                eye);
 
-                    Blitter.BlitCameraTexture(
-                        commandBuffer,
-                        data.GaussianSplatRT,
-                        data.SourceTexture,
-                        matComposite,
-                        0);
+                            GaussianSplatRenderSystem.instance.RenderPreparedSplats(
+                                commandBuffer,
+                                eye);
+                        }
 
-                    commandBuffer.EndSample(GaussianSplatRenderSystem.s_ProfCompose);
+                        // Composite the Aras accumulation into the corresponding eye
+                        // slice of the final XR camera target. The camera target itself
+                        // retains URP's configured MSAA (for example 4x).
+                        commandBuffer.BeginSample(GaussianSplatRenderSystem.s_ProfCompose);
+
+                        for (int eye = 0; eye < 2; eye++)
+                        {
+                            CoreUtils.SetRenderTarget(
+                                commandBuffer,
+                                data.SourceTexture,
+                                ClearFlag.None,
+                                Color.clear,
+                                0,
+                                CubemapFace.Unknown,
+                                eye);
+
+                            commandBuffer.SetGlobalInt(s_CustomStereoEyeIndex, eye);
+
+                            // Composite shader pass 1 is the Texture2DArray path.
+                            commandBuffer.DrawProcedural(
+                                Matrix4x4.identity,
+                                prepared.matComposite,
+                                1,
+                                MeshTopology.Triangles,
+                                3,
+                                1);
+                        }
+
+                        commandBuffer.EndSample(GaussianSplatRenderSystem.s_ProfCompose);
+                    }
+                    else
+                    {
+                        // Known-good v3 path.
+                        CoreUtils.SetRenderTarget(
+                            commandBuffer,
+                            data.GaussianSplatRT,
+                            data.ResolvedDepth,
+                            ClearFlag.Color,
+                            Color.clear);
+
+                        Material matComposite =
+                            GaussianSplatRenderSystem.instance.SortAndRenderSplats(
+                                data.CameraData.camera,
+                                commandBuffer);
+
+                        if (matComposite == null)
+                            return;
+
+                        commandBuffer.BeginSample(GaussianSplatRenderSystem.s_ProfCompose);
+
+                        // Composite shader pass 0 is the original Texture2D path.
+                        Blitter.BlitCameraTexture(
+                            commandBuffer,
+                            data.GaussianSplatRT,
+                            data.SourceTexture,
+                            matComposite,
+                            0);
+
+                        commandBuffer.EndSample(GaussianSplatRenderSystem.s_ProfCompose);
+                    }
                 });
             }
         }
@@ -114,6 +213,7 @@ namespace GaussianSplatting.Runtime
         public override void OnCameraPreCull(ScriptableRenderer renderer, in CameraData cameraData)
         {
             m_HasCamera = false;
+
             var system = GaussianSplatRenderSystem.instance;
             if (!system.GatherSplatsForCamera(cameraData.camera))
                 return;
@@ -126,9 +226,8 @@ namespace GaussianSplatting.Runtime
             if (!m_HasCamera)
                 return;
 
-            // Ask URP to make a camera depth texture available before this pass.
-            // This is intentionally done here; Unity's URP API documents ConfigureInput
-            // as an AddRenderPasses-time requirement.
+            // Required for the single-sample depth surface used by the v3
+            // Gaussian target and by each Single Pass eye slice.
             m_Pass.ConfigureInput(ScriptableRenderPassInput.Depth);
             renderer.EnqueuePass(m_Pass);
         }
@@ -139,4 +238,4 @@ namespace GaussianSplatting.Runtime
         }
     }
 }
-#endif // #if GS_ENABLE_URP
+#endif // GS_ENABLE_URP

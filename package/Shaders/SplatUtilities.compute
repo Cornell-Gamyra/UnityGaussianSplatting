@@ -40,6 +40,14 @@
 float4x4 _MatrixObjectToWorld;
 float4x4 _MatrixWorldToObject;
 float4x4 _MatrixMV;
+
+float4x4 _ViewProjMatrixLeft;
+float4x4 _ViewProjMatrixRight;
+float4x4 _MatrixMVLeft;
+float4x4 _MatrixMVRight;
+float4x4 _MatrixProjLeft;
+float4x4 _MatrixProjRight;
+
 float4 _VecScreenParams;
 float4 _VecWorldSpaceCameraPos;
 int _SelectionMode;
@@ -87,6 +95,7 @@ float _SplatScale;
 float _SplatOpacityScale;
 uint _SHOrder;
 uint _SHOnly;
+uint _IsStereo;
 
 uint _SplatCutoutsCount;
 
@@ -186,6 +195,46 @@ bool IsSplatCut(float3 pos)
     return finalCut;
 }
 
+SplatViewData BuildStereoEyeViewData(
+    SplatData splat,
+    float3 centerWorldPos,
+    float3 cov3d0,
+    float3 cov3d1,
+    uint2 packedColor,
+    float4x4 viewProjMatrix,
+    float4x4 matrixMV,
+    float4x4 projectionMatrix,
+    bool hidden)
+{
+    SplatViewData view = (SplatViewData)0;
+
+    float4 centerClipPos =
+        mul(viewProjMatrix, float4(centerWorldPos, 1));
+
+    if (hidden)
+        centerClipPos.w = 0;
+
+    view.pos = centerClipPos;
+
+    if (centerClipPos.w > 0)
+    {
+        // Full per-eye 2D covariance. The right eye does not reuse
+        // the left-eye ellipse axes.
+        float3 cov2d = CalcCovariance2D(
+            splat.pos,
+            cov3d0,
+            cov3d1,
+            matrixMV,
+            projectionMatrix,
+            _VecScreenParams);
+
+        DecomposeCovariance(cov2d, view.axis1, view.axis2);
+        view.color = packedColor;
+    }
+
+    return view;
+}
+
 [numthreads(GROUP_SIZE,1,1)]
 void CSCalcViewData (uint3 id : SV_DispatchThreadID)
 {
@@ -194,61 +243,156 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
         return;
 
     SplatData splat = LoadSplatData(idx);
-    SplatViewData view = (SplatViewData)0;
-    
-    float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos,1)).xyz;
-    float4 centerClipPos = mul(UNITY_MATRIX_VP, float4(centerWorldPos, 1));
-    half opacityScale = _SplatOpacityScale;
-    float splatScale = _SplatScale;
 
-    // deleted?
+    // IMPORTANT: leave the existing mono / Multi Pass path unchanged.
+    // This keeps the known-good v3 appearance and behavior intact.
+    if (_IsStereo == 0)
+    {
+        SplatViewData view = (SplatViewData)0;
+
+        float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos,1)).xyz;
+        float4 centerClipPos = mul(UNITY_MATRIX_VP, float4(centerWorldPos, 1));
+        half opacityScale = _SplatOpacityScale;
+        float splatScale = _SplatScale;
+
+        // deleted?
+        if (_SplatBitsValid)
+        {
+            uint wordIdx = idx / 32;
+            uint bitIdx = idx & 31;
+            uint wordVal = _SplatDeletedBits.Load(wordIdx * 4);
+            if (wordVal & (1 << bitIdx))
+            {
+                centerClipPos.w = 0;
+            }
+        }
+
+        // cutouts
+        if (IsSplatCut(splat.pos))
+        {
+            centerClipPos.w = 0;
+        }
+
+        view.pos = centerClipPos;
+        bool behindCam = centerClipPos.w <= 0;
+        if (!behindCam)
+        {
+            float4 boxRot = splat.rot;
+            float3 boxSize = splat.scale;
+
+            float3x3 splatRotScaleMat = CalcMatrixFromRotationScale(boxRot, boxSize);
+
+            float3 cov3d0, cov3d1;
+            CalcCovariance3D(splatRotScaleMat, cov3d0, cov3d1);
+            float splatScale2 = splatScale * splatScale;
+            cov3d0 *= splatScale2;
+            cov3d1 *= splatScale2;
+            float3 cov2d = CalcCovariance2D(splat.pos, cov3d0, cov3d1, _MatrixMV, UNITY_MATRIX_P, _VecScreenParams);
+
+            DecomposeCovariance(cov2d, view.axis1, view.axis2);
+
+            float3 worldViewDir = _VecWorldSpaceCameraPos.xyz - centerWorldPos;
+            float3 objViewDir = mul((float3x3)_MatrixWorldToObject, worldViewDir);
+            objViewDir = normalize(objViewDir);
+
+            half4 col;
+            col.rgb = ShadeSH(splat.sh, objViewDir, _SHOrder, _SHOnly != 0);
+            col.a = min(splat.opacity * opacityScale, 65000);
+            view.color.x = (f32tof16(col.r) << 16) | f32tof16(col.g);
+            view.color.y = (f32tof16(col.b) << 16) | f32tof16(col.a);
+        }
+
+        _SplatViewData[idx] = view;
+        return;
+    }
+
+    // Single Pass stereo path.
+    float3 centerWorldPos =
+        mul(_MatrixObjectToWorld, float4(splat.pos, 1)).xyz;
+
+    bool hidden = false;
+
     if (_SplatBitsValid)
     {
         uint wordIdx = idx / 32;
         uint bitIdx = idx & 31;
         uint wordVal = _SplatDeletedBits.Load(wordIdx * 4);
-        if (wordVal & (1 << bitIdx))
-        {
-            centerClipPos.w = 0;
-        }
+        hidden = (wordVal & (1 << bitIdx)) != 0;
     }
 
-    // cutouts
     if (IsSplatCut(splat.pos))
+        hidden = true;
+
+    // 3D covariance is view-independent, so calculate it once.
+    float3x3 splatRotScaleMat =
+        CalcMatrixFromRotationScale(splat.rot, splat.scale);
+
+    float3 cov3d0;
+    float3 cov3d1;
+    CalcCovariance3D(splatRotScaleMat, cov3d0, cov3d1);
+
+    float splatScale2 = _SplatScale * _SplatScale;
+    cov3d0 *= splatScale2;
+    cov3d1 *= splatScale2;
+
+    // Preserve the existing Aras SH/color path. The color is calculated
+    // once using the same center-camera position already used by the
+    // existing renderer, then shared by both eyes.
+    uint2 packedColor = uint2(0, 0);
+
+    if (!hidden)
     {
-        centerClipPos.w = 0;
-    }
+        float3 worldViewDir =
+            _VecWorldSpaceCameraPos.xyz - centerWorldPos;
 
-    view.pos = centerClipPos;
-    bool behindCam = centerClipPos.w <= 0;
-    if (!behindCam)
-    {
-        float4 boxRot = splat.rot;
-        float3 boxSize = splat.scale;
+        float3 objViewDir =
+            mul((float3x3)_MatrixWorldToObject, worldViewDir);
 
-        float3x3 splatRotScaleMat = CalcMatrixFromRotationScale(boxRot, boxSize);
-
-        float3 cov3d0, cov3d1;
-        CalcCovariance3D(splatRotScaleMat, cov3d0, cov3d1);
-        float splatScale2 = splatScale * splatScale;
-        cov3d0 *= splatScale2;
-        cov3d1 *= splatScale2;
-        float3 cov2d = CalcCovariance2D(splat.pos, cov3d0, cov3d1, _MatrixMV, UNITY_MATRIX_P, _VecScreenParams);
-        
-        DecomposeCovariance(cov2d, view.axis1, view.axis2);
-
-        float3 worldViewDir = _VecWorldSpaceCameraPos.xyz - centerWorldPos;
-        float3 objViewDir = mul((float3x3)_MatrixWorldToObject, worldViewDir);
         objViewDir = normalize(objViewDir);
 
         half4 col;
-        col.rgb = ShadeSH(splat.sh, objViewDir, _SHOrder, _SHOnly != 0);
-        col.a = min(splat.opacity * opacityScale, 65000);
-        view.color.x = (f32tof16(col.r) << 16) | f32tof16(col.g);
-        view.color.y = (f32tof16(col.b) << 16) | f32tof16(col.a);
+        col.rgb = ShadeSH(
+            splat.sh,
+            objViewDir,
+            _SHOrder,
+            _SHOnly != 0);
+
+        col.a =
+            min(splat.opacity * _SplatOpacityScale, 65000);
+
+        packedColor.x =
+            (f32tof16(col.r) << 16) | f32tof16(col.g);
+
+        packedColor.y =
+            (f32tof16(col.b) << 16) | f32tof16(col.a);
     }
-    
-    _SplatViewData[idx] = view;
+
+    SplatViewData leftView =
+        BuildStereoEyeViewData(
+            splat,
+            centerWorldPos,
+            cov3d0,
+            cov3d1,
+            packedColor,
+            _ViewProjMatrixLeft,
+            _MatrixMVLeft,
+            _MatrixProjLeft,
+            hidden);
+
+    SplatViewData rightView =
+        BuildStereoEyeViewData(
+            splat,
+            centerWorldPos,
+            cov3d0,
+            cov3d1,
+            packedColor,
+            _ViewProjMatrixRight,
+            _MatrixMVRight,
+            _MatrixProjRight,
+            hidden);
+
+    _SplatViewData[idx * 2] = leftView;
+    _SplatViewData[idx * 2 + 1] = rightView;
 }
 
 

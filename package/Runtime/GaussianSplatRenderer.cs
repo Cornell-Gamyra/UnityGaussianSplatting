@@ -31,6 +31,24 @@ namespace GaussianSplatting.Runtime
 
         CommandBuffer m_CommandBuffer;
 
+        public struct RenderItem
+        {
+            public GaussianSplatRenderer gs;
+            public Material displayMat;
+            public MaterialPropertyBlock mpb;
+            public int indexCount;
+            public int instanceCount;
+            public MeshTopology topology;
+        }
+
+        public sealed class PreparedRenderData
+        {
+            public Material matComposite;
+            public readonly List<RenderItem> renderItems = new();
+        }
+
+        PreparedRenderData m_LastPreparedData;
+
         public void RegisterSplat(GaussianSplatRenderer r)
         {
             if (m_Splats.Count == 0)
@@ -105,9 +123,13 @@ namespace GaussianSplatting.Runtime
         }
 
         // ReSharper disable once MemberCanBePrivate.Global - used by HDRP/URP features that are not always compiled
-        public Material SortAndRenderSplats(Camera cam, CommandBuffer cmb)
+        public PreparedRenderData PrepareSplats(Camera cam, CommandBuffer cmb)
         {
+            m_LastPreparedData ??= new PreparedRenderData();
+            m_LastPreparedData.renderItems.Clear();
+
             Material matComposite = null;
+
             foreach (var kvp in m_ActiveSplats)
             {
                 var gs = kvp.Item1;
@@ -115,14 +137,15 @@ namespace GaussianSplatting.Runtime
                 matComposite = gs.m_MatComposite;
                 var mpb = kvp.Item2;
 
-                // sort
+                // Sort once for the prepared render data. In Single Pass this
+                // prepared data is reused by both eye draws.
                 var matrix = gs.transform.localToWorldMatrix;
                 if (gs.m_FrameCounter % gs.m_SortNthFrame == 0)
                     gs.SortPoints(cmb, cam, matrix);
                 ++gs.m_FrameCounter;
 
-                // cache view
-                kvp.Item2.Clear();
+                mpb.Clear();
+
                 Material displayMat = gs.m_RenderMode switch
                 {
                     GaussianSplatRenderer.RenderMode.DebugPoints => gs.m_MatDebugPoints,
@@ -131,41 +154,91 @@ namespace GaussianSplatting.Runtime
                     GaussianSplatRenderer.RenderMode.DebugChunkBounds => gs.m_MatDebugBoxes,
                     _ => gs.m_MatSplats
                 };
+
                 if (displayMat == null)
                     continue;
 
-                gs.SetAssetDataOnMaterial(mpb);
+                gs.SetAssetDataOnMaterial(mpb, -1);
                 mpb.SetBuffer(GaussianSplatRenderer.Props.SplatChunks, gs.m_GpuChunks);
-
                 mpb.SetBuffer(GaussianSplatRenderer.Props.SplatViewData, gs.m_GpuView);
-
                 mpb.SetBuffer(GaussianSplatRenderer.Props.OrderBuffer, gs.m_GpuSortKeys);
                 mpb.SetFloat(GaussianSplatRenderer.Props.SplatScale, gs.m_SplatScale);
                 mpb.SetFloat(GaussianSplatRenderer.Props.SplatOpacityScale, gs.m_OpacityScale);
                 mpb.SetFloat(GaussianSplatRenderer.Props.SplatSize, gs.m_PointDisplaySize);
                 mpb.SetInteger(GaussianSplatRenderer.Props.SHOrder, gs.m_SHOrder);
                 mpb.SetInteger(GaussianSplatRenderer.Props.SHOnly, gs.m_SHOnly ? 1 : 0);
-                mpb.SetInteger(GaussianSplatRenderer.Props.DisplayIndex, gs.m_RenderMode == GaussianSplatRenderer.RenderMode.DebugPointIndices ? 1 : 0);
-                mpb.SetInteger(GaussianSplatRenderer.Props.DisplayChunks, gs.m_RenderMode == GaussianSplatRenderer.RenderMode.DebugChunkBounds ? 1 : 0);
+                mpb.SetInteger(
+                    GaussianSplatRenderer.Props.DisplayIndex,
+                    gs.m_RenderMode == GaussianSplatRenderer.RenderMode.DebugPointIndices ? 1 : 0);
+                mpb.SetInteger(
+                    GaussianSplatRenderer.Props.DisplayChunks,
+                    gs.m_RenderMode == GaussianSplatRenderer.RenderMode.DebugChunkBounds ? 1 : 0);
 
                 cmb.BeginSample(s_ProfCalcView);
                 gs.CalcViewData(cmb, cam);
                 cmb.EndSample(s_ProfCalcView);
 
-                // draw
                 int indexCount = 6;
                 int instanceCount = gs.splatCount;
                 MeshTopology topology = MeshTopology.Triangles;
-                if (gs.m_RenderMode is GaussianSplatRenderer.RenderMode.DebugBoxes or GaussianSplatRenderer.RenderMode.DebugChunkBounds)
+
+                if (gs.m_RenderMode is
+                    GaussianSplatRenderer.RenderMode.DebugBoxes or
+                    GaussianSplatRenderer.RenderMode.DebugChunkBounds)
+                {
                     indexCount = 36;
+                }
+
                 if (gs.m_RenderMode == GaussianSplatRenderer.RenderMode.DebugChunkBounds)
+                {
                     instanceCount = gs.m_GpuChunksValid ? gs.m_GpuChunks.count : 0;
+                }
+
+                m_LastPreparedData.renderItems.Add(new RenderItem
+                {
+                    gs = gs,
+                    displayMat = displayMat,
+                    mpb = mpb,
+                    indexCount = indexCount,
+                    instanceCount = instanceCount,
+                    topology = topology
+                });
+            }
+
+            m_LastPreparedData.matComposite = matComposite;
+            return m_LastPreparedData;
+        }
+
+        public void RenderPreparedSplats(CommandBuffer cmb, int eyeIndex)
+        {
+            if (m_LastPreparedData == null || m_LastPreparedData.renderItems.Count == 0)
+                return;
+
+            foreach (var item in m_LastPreparedData.renderItems)
+            {
+                bool stereo = eyeIndex >= 0;
+                item.mpb.SetInteger(GaussianSplatRenderer.Props.EyeIndex, stereo ? eyeIndex : 0);
+                item.mpb.SetInteger(GaussianSplatRenderer.Props.IsStereo, stereo ? 1 : 0);
 
                 cmb.BeginSample(s_ProfDraw);
-                cmb.DrawProcedural(gs.m_GpuIndexBuffer, matrix, displayMat, 0, topology, indexCount, instanceCount, mpb);
+                cmb.DrawProcedural(
+                    item.gs.m_GpuIndexBuffer,
+                    item.gs.transform.localToWorldMatrix,
+                    item.displayMat,
+                    0,
+                    item.topology,
+                    item.indexCount,
+                    item.instanceCount,
+                    item.mpb);
                 cmb.EndSample(s_ProfDraw);
             }
-            return matComposite;
+        }
+
+        public Material SortAndRenderSplats(Camera cam, CommandBuffer cmb)
+        {
+            PreparedRenderData renderData = PrepareSplats(cam, cmb);
+            RenderPreparedSplats(cmb, -1);
+            return renderData.matComposite;
         }
 
         // ReSharper disable once MemberCanBePrivate.Global - used by HDRP/URP features that are not always compiled
@@ -300,6 +373,8 @@ namespace GaussianSplatting.Runtime
             public static readonly int SplatBitsValid = Shader.PropertyToID("_SplatBitsValid");
             public static readonly int SplatFormat = Shader.PropertyToID("_SplatFormat");
             public static readonly int SplatChunks = Shader.PropertyToID("_SplatChunks");
+            public static readonly int EyeIndex = Shader.PropertyToID("_EyeIndex");
+            public static readonly int IsStereo = Shader.PropertyToID("_IsStereo");
             public static readonly int SplatChunkCount = Shader.PropertyToID("_SplatChunkCount");
             public static readonly int SplatViewData = Shader.PropertyToID("_SplatViewData");
             public static readonly int OrderBuffer = Shader.PropertyToID("_OrderBuffer");
@@ -331,6 +406,12 @@ namespace GaussianSplatting.Runtime
             public static readonly int SelectionMode = Shader.PropertyToID("_SelectionMode");
             public static readonly int SplatPosMouseDown = Shader.PropertyToID("_SplatPosMouseDown");
             public static readonly int SplatOtherMouseDown = Shader.PropertyToID("_SplatOtherMouseDown");
+            public static readonly int ViewProjMatrixLeft = Shader.PropertyToID("_ViewProjMatrixLeft");
+            public static readonly int ViewProjMatrixRight = Shader.PropertyToID("_ViewProjMatrixRight");
+            public static readonly int MatrixMVLeft = Shader.PropertyToID("_MatrixMVLeft");
+            public static readonly int MatrixMVRight = Shader.PropertyToID("_MatrixMVRight");
+            public static readonly int MatrixProjLeft = Shader.PropertyToID("_MatrixProjLeft");
+            public static readonly int MatrixProjRight = Shader.PropertyToID("_MatrixProjRight");
         }
 
         [field: NonSerialized] public bool editModified { get; private set; }
@@ -506,7 +587,7 @@ namespace GaussianSplatting.Runtime
                 m_GpuChunksValid = false;
             }
 
-            m_GpuView = new GraphicsBuffer(GraphicsBuffer.Target.Structured, m_Asset.splatCount, kGpuViewDataSize);
+            m_GpuView = new GraphicsBuffer(GraphicsBuffer.Target.Structured, m_Asset.splatCount * 2, kGpuViewDataSize);
             m_GpuIndexBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Index, 36, 2);
             // cube indices, most often we use only the first quad
             m_GpuIndexBuffer.SetData(new ushort[]
@@ -611,7 +692,7 @@ namespace GaussianSplatting.Runtime
             cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatCutouts, m_GpuEditCutouts);
         }
 
-        internal void SetAssetDataOnMaterial(MaterialPropertyBlock mat)
+        internal void SetAssetDataOnMaterial(MaterialPropertyBlock mat, int eyeIndex = -1)
         {
             mat.SetBuffer(Props.SplatPos, m_GpuPosData);
             mat.SetBuffer(Props.SplatOther, m_GpuOtherData);
@@ -619,6 +700,11 @@ namespace GaussianSplatting.Runtime
             mat.SetTexture(Props.SplatColor, m_GpuColorData);
             mat.SetBuffer(Props.SplatSelectedBits, m_GpuEditSelected ?? m_GpuPosData);
             mat.SetBuffer(Props.SplatDeletedBits, m_GpuEditDeleted ?? m_GpuPosData);
+
+            bool stereo = eyeIndex >= 0;
+            mat.SetInteger(Props.EyeIndex, stereo ? eyeIndex : 0);
+            mat.SetInteger(Props.IsStereo, stereo ? 1 : 0);
+
             mat.SetInt(Props.SplatBitsValid, m_GpuEditSelected != null && m_GpuEditDeleted != null ? 1 : 0);
             uint format = (uint)m_Asset.posFormat | ((uint)m_Asset.scaleFormat << 8) | ((uint)m_Asset.shFormat << 16);
             mat.SetInteger(Props.SplatFormat, (int)format);
@@ -688,17 +774,78 @@ namespace GaussianSplatting.Runtime
             Matrix4x4 matView = cam.worldToCameraMatrix;
             Matrix4x4 matO2W = tr.localToWorldMatrix;
             Matrix4x4 matW2O = tr.worldToLocalMatrix;
-            int screenW = cam.pixelWidth, screenH = cam.pixelHeight;
-            int eyeW = XRSettings.eyeTextureWidth, eyeH = XRSettings.eyeTextureHeight;
-            Vector4 screenPar = new Vector4(eyeW != 0 ? eyeW : screenW, eyeH != 0 ? eyeH : screenH, 0, 0);
+            int screenW = cam.pixelWidth;
+            int screenH = cam.pixelHeight;
+            int eyeW = XRSettings.eyeTextureWidth;
+            int eyeH = XRSettings.eyeTextureHeight;
+            Vector4 screenPar = new Vector4(
+                eyeW != 0 ? eyeW : screenW,
+                eyeH != 0 ? eyeH : screenH,
+                0,
+                0);
             Vector4 camPos = cam.transform.position;
 
-            // calculate view dependent data for each splat
             SetAssetDataOnCS(cmb, KernelIndices.CalcViewData);
 
+            // Keep the existing mono/Multi Pass matrices populated.
             cmb.SetComputeMatrixParam(m_CSSplatUtilities, Props.MatrixMV, matView * matO2W);
             cmb.SetComputeMatrixParam(m_CSSplatUtilities, Props.MatrixObjectToWorld, matO2W);
             cmb.SetComputeMatrixParam(m_CSSplatUtilities, Props.MatrixWorldToObject, matW2O);
+
+            bool isStereo =
+                XRSettings.enabled &&
+                cam.stereoEnabled &&
+                (XRSettings.stereoRenderingMode == XRSettings.StereoRenderingMode.SinglePassInstanced ||
+                 XRSettings.stereoRenderingMode == XRSettings.StereoRenderingMode.SinglePassMultiview) &&
+                !Application.isEditor;
+
+            if (isStereo)
+            {
+                Matrix4x4 leftView =
+                    cam.GetStereoViewMatrix(Camera.StereoscopicEye.Left);
+                Matrix4x4 leftProjection =
+                    GL.GetGPUProjectionMatrix(
+                        cam.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left),
+                        true);
+
+                Matrix4x4 rightView =
+                    cam.GetStereoViewMatrix(Camera.StereoscopicEye.Right);
+                Matrix4x4 rightProjection =
+                    GL.GetGPUProjectionMatrix(
+                        cam.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right),
+                        true);
+
+                cmb.SetComputeMatrixParam(
+                    m_CSSplatUtilities,
+                    Props.ViewProjMatrixLeft,
+                    leftProjection * leftView);
+                cmb.SetComputeMatrixParam(
+                    m_CSSplatUtilities,
+                    Props.ViewProjMatrixRight,
+                    rightProjection * rightView);
+                cmb.SetComputeMatrixParam(
+                    m_CSSplatUtilities,
+                    Props.MatrixMVLeft,
+                    leftView * matO2W);
+                cmb.SetComputeMatrixParam(
+                    m_CSSplatUtilities,
+                    Props.MatrixMVRight,
+                    rightView * matO2W);
+                cmb.SetComputeMatrixParam(
+                    m_CSSplatUtilities,
+                    Props.MatrixProjLeft,
+                    leftProjection);
+                cmb.SetComputeMatrixParam(
+                    m_CSSplatUtilities,
+                    Props.MatrixProjRight,
+                    rightProjection);
+
+                cmb.SetComputeIntParam(m_CSSplatUtilities, Props.IsStereo, 1);
+            }
+            else
+            {
+                cmb.SetComputeIntParam(m_CSSplatUtilities, Props.IsStereo, 0);
+            }
 
             cmb.SetComputeVectorParam(m_CSSplatUtilities, Props.VecScreenParams, screenPar);
             cmb.SetComputeVectorParam(m_CSSplatUtilities, Props.VecWorldSpaceCameraPos, camPos);
@@ -707,8 +854,20 @@ namespace GaussianSplatting.Runtime
             cmb.SetComputeIntParam(m_CSSplatUtilities, Props.SHOrder, m_SHOrder);
             cmb.SetComputeIntParam(m_CSSplatUtilities, Props.SHOnly, m_SHOnly ? 1 : 0);
 
-            m_CSSplatUtilities.GetKernelThreadGroupSizes((int)KernelIndices.CalcViewData, out uint gsX, out _, out _);
-            cmb.DispatchCompute(m_CSSplatUtilities, (int)KernelIndices.CalcViewData, (m_GpuView.count + (int)gsX - 1) / (int)gsX, 1, 1);
+            m_CSSplatUtilities.GetKernelThreadGroupSizes(
+                (int)KernelIndices.CalcViewData,
+                out uint gsX,
+                out _,
+                out _);
+
+            // The view buffer has 2 entries per splat, but the compute kernel
+            // dispatch remains one thread per splat.
+            cmb.DispatchCompute(
+                m_CSSplatUtilities,
+                (int)KernelIndices.CalcViewData,
+                (m_SplatCount + (int)gsX - 1) / (int)gsX,
+                1,
+                1);
         }
 
         internal void SortPoints(CommandBuffer cmd, Camera cam, Matrix4x4 matrix)
@@ -736,7 +895,8 @@ namespace GaussianSplatting.Runtime
 
             // sort the splats
             EnsureSorterAndRegister();
-            m_Sorter.Dispatch(cmd, m_SorterArgs);
+            if (m_Sorter.Valid)
+                m_Sorter.Dispatch(cmd, m_SorterArgs);
             cmd.EndSample(s_ProfSort);
         }
 
@@ -1099,7 +1259,7 @@ namespace GaussianSplatting.Runtime
             ClearGraphicsBuffer(newEditSelectedMouseDown);
             ClearGraphicsBuffer(newEditDeleted);
 
-            var newGpuView = new GraphicsBuffer(GraphicsBuffer.Target.Structured, newSplatCount, kGpuViewDataSize);
+            var newGpuView = new GraphicsBuffer(GraphicsBuffer.Target.Structured, newSplatCount * 2, kGpuViewDataSize);
             InitSortBuffers(newSplatCount);
 
             // copy existing data over into new buffers
